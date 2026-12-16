@@ -6,12 +6,7 @@ interface HistoryPageProps {
 }
 
 // Relative /api URLs work same-origin (served by the bot) and in dev
-// (vite proxies /api → :3001). The dashboard token rides the query string
-// when one is set (?token=... in the page URL).
-function apiQueryString(): string {
-  const token = new URLSearchParams(window.location.search).get('token');
-  return token ? `?token=${encodeURIComponent(token)}` : '';
-}
+// (vite proxies /api -> :3001). Auth rides in the HttpOnly session cookie.
 
 // Static Tailwind class map — interpolated bg-${color}-400 strings are
 // invisible to the JIT compiler and only worked by coincidence
@@ -35,7 +30,7 @@ export function HistoryPage({ onBack }: HistoryPageProps) {
   const fetchHistory = async () => {
     try {
       setLoading(true);
-      const response = await fetch(`/api/history${apiQueryString()}`);
+      const response = await fetch('/api/history', { credentials: 'same-origin' });
       if (!response.ok) throw new Error('Failed to fetch history');
       const data = await response.json();
       setHistory(data);
@@ -50,7 +45,9 @@ export function HistoryPage({ onBack }: HistoryPageProps) {
 
   const fetchSession = async (sessionId: string) => {
     try {
-      const response = await fetch(`/api/history/${sessionId}${apiQueryString()}`);
+      const response = await fetch(`/api/history/${encodeURIComponent(sessionId)}`, {
+        credentials: 'same-origin',
+      });
       if (!response.ok) throw new Error('Failed to fetch session');
       const data = await response.json();
       setSelectedSession(data);

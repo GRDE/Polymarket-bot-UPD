@@ -77,15 +77,17 @@ export function WalletList({ state }: WalletListProps) {
                   >
                     📋
                   </button>
-                  <a
-                    href={`https://polygonscan.com/address/${wallet}`}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="p-2 rounded-lg bg-poly-gray hover:bg-poly-border transition-colors text-gray-400 hover:text-white"
-                    title="View on Polygonscan"
-                  >
-                    🔗
-                  </a>
+                  {/^0x[a-fA-F0-9]{40}$/.test(wallet) && (
+                    <a
+                      href={`https://polygonscan.com/address/${wallet}`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="p-2 rounded-lg bg-poly-gray hover:bg-poly-border transition-colors text-gray-400 hover:text-white"
+                      title="View on Polygonscan"
+                    >
+                      🔗
+                    </a>
+                  )}
                 </div>
               </div>
             ))}

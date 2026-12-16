@@ -46,16 +46,17 @@ class DashboardEmitter extends EventEmitter {
 
   log(level: LogLevel, message: string, data?: unknown): void {
     const entry: LogEntry = {
-      id: `${Date.now()}-${Math.random().toString(36).substr(2, 9)}`,
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 11)}`,
       timestamp: new Date().toISOString(),
       level,
       message,
       data,
     };
 
-    this.logs.unshift(entry);
-    if (this.logs.length > this.maxLogs) {
-      this.logs = this.logs.slice(0, this.maxLogs);
+    // Append O(1) instead of unshift O(N); trim only when buffer exceeds 2x maxLogs
+    this.logs.push(entry);
+    if (this.logs.length > this.maxLogs * 2) {
+      this.logs = this.logs.slice(-this.maxLogs);
     }
 
     this.emit('log', entry);
@@ -70,14 +71,15 @@ class DashboardEmitter extends EventEmitter {
   }
 
   getLogs(): LogEntry[] {
-    return [...this.logs];
+    const start = Math.max(0, this.logs.length - this.maxLogs);
+    return this.logs.slice(start).reverse();
   }
 
   getFullData() {
     return {
       state: this.state,
       config: this.config,
-      logs: this.logs,
+      logs: this.getLogs(),
     };
   }
 

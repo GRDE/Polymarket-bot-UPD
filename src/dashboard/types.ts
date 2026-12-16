@@ -199,6 +199,15 @@ export interface DashboardData {
 }
 
 export interface WebSocketMessage {
-  type: 'state' | 'log' | 'config' | 'full';
+  type: 'state' | 'log' | 'config' | 'full' | 'error';
   payload: unknown;
+}
+
+export interface DashboardAuthInfo {
+  authEnabled: boolean;
+  authenticated: boolean;
+  user?: {
+    username: string;
+    role: 'admin' | 'readonly';
+  };
 }

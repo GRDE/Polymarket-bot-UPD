@@ -4,11 +4,12 @@ import type { BotState } from '../types';
 interface PositionsPageProps {
     onBack: () => void;
     state: BotState | null;
+    readOnly?: boolean;
     onClosePosition: (tokenId: string, size: number) => void;
     onRedeemPosition: (conditionId: string) => void;
 }
 
-export function PositionsPage({ onBack, state, onClosePosition, onRedeemPosition }: PositionsPageProps) {
+export function PositionsPage({ onBack, state, readOnly, onClosePosition, onRedeemPosition }: PositionsPageProps) {
     const [closingId, setClosingId] = useState<string | null>(null);
     const [redeemingId, setRedeemingId] = useState<string | null>(null);
 
@@ -135,8 +136,8 @@ export function PositionsPage({ onBack, state, onClosePosition, onRedeemPosition
                                                                     pos.isWinner ? (
                                                                         <button
                                                                             onClick={() => handleRedeem(pos)}
-                                                                            disabled={redeemingId === pos.conditionId}
-                                                                            className={`btn ${redeemingId === pos.conditionId ? 'btn-secondary opacity-50' : 'btn-primary bg-green-500 hover:bg-green-600'} text-sm px-4 py-2`}
+                                                                            disabled={readOnly || redeemingId === pos.conditionId}
+                                                                            className={`btn ${readOnly || redeemingId === pos.conditionId ? 'btn-secondary opacity-50 cursor-not-allowed' : 'btn-primary bg-green-500 hover:bg-green-600'} text-sm px-4 py-2`}
                                                                         >
                                                                             {redeemingId === pos.conditionId ? 'Redeeming...' : '💰 Redeem'}
                                                                         </button>
@@ -146,8 +147,8 @@ export function PositionsPage({ onBack, state, onClosePosition, onRedeemPosition
                                                                 ) : (
                                                                     <button
                                                                         onClick={() => handleClose(pos)}
-                                                                        disabled={isClosing}
-                                                                        className={`btn ${isClosing ? 'btn-secondary opacity-50' : 'btn-primary bg-red-500 hover:bg-red-600'} text-sm px-4 py-2`}
+                                                                        disabled={readOnly || isClosing}
+                                                                        className={`btn ${readOnly || isClosing ? 'btn-secondary opacity-50 cursor-not-allowed' : 'btn-primary bg-red-500 hover:bg-red-600'} text-sm px-4 py-2`}
                                                                     >
                                                                         {isClosing ? 'Closing...' : 'Close'}
                                                                     </button>

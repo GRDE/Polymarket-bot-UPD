@@ -20,9 +20,9 @@ import {
   OnchainService,
 } from './src/index.js';
 import { CTFClient } from './src/clients/ctf-client.js';
-import { startDashboard, dashboardEmitter } from './src/dashboard/index.js';
+import { startDashboard, stopDashboard, dashboardEmitter } from './src/dashboard/index.js';
 import type { BotState, BotConfig, LogLevel, DipArbSignal, SmartMoneySignal } from './src/dashboard/types.js';
-import { loadHistory, saveHistory, createSessionFromState, type TradeRecord, type SessionSummary } from './src/dashboard/session-history.js';
+import { loadHistory, saveHistory, saveHistoryAsync, createSessionFromState, type TradeRecord, type SessionSummary } from './src/dashboard/session-history.js';
 import { resolvePolygonRpcUrl } from './src/utils/rpc.js';
 import {
   computeWalletQualityFromPositions,
@@ -41,14 +41,33 @@ import { fetchClosedPnls } from './src/utils/closed-positions.js';
 // ============================================================================
 
 const CAPITAL_USD = parseFloat(process.env.CAPITAL_USD || '250');
+const DEFAULT_MAX_PER_TRADE_PCT = CAPITAL_USD <= 150 ? 0.06 : 0.02;
+const DEFAULT_MIN_ORDER_USD = CAPITAL_USD <= 150 ? 2 : 5;
+const MAX_PER_TRADE_PCT = parseFloat(process.env.MAX_PER_TRADE_PCT || String(DEFAULT_MAX_PER_TRADE_PCT));
+const MIN_ORDER_USD = parseFloat(process.env.MIN_ORDER_USD || String(DEFAULT_MIN_ORDER_USD));
+const STATUS_LOG_INTERVAL_MS = parseInt(process.env.STATUS_LOG_INTERVAL_MS || '300000', 10);
+
+function getConfiguredPrivateKey(): string | undefined {
+  const raw = process.env.POLYMARKET_PRIVATE_KEY?.trim();
+  if (!raw || raw === 'your_private_key_here') return undefined;
+  return raw;
+}
+
+function parseCustomWallets(raw?: string): string[] {
+  if (!raw?.trim()) return [];
+  return raw
+    .split(',')
+    .map((w) => w.trim())
+    .filter((w) => /^0x[a-fA-F0-9]{40}$/.test(w));
+}
 
 let CONFIG = {
   capital: {
     totalUsd: CAPITAL_USD,
-    maxPerTradePct: 0.02,  // 🔴 FIXED: Reduced from 3% to 2%
+    maxPerTradePct: MAX_PER_TRADE_PCT,
     maxPerMarketPct: 0.10,
     maxTotalExposurePct: 0.30,
-    minOrderUsd: 5,
+    minOrderUsd: MIN_ORDER_USD,
     strategyAllocation: {
       smartMoney: 0.60,
       arbitrage: 0.20,
@@ -81,7 +100,7 @@ let CONFIG = {
   },
 
   smartMoney: {
-    enabled: process.env.SMARTMONEY_ENABLED !== 'false',
+    enabled: process.env.SMARTMONEY_ENABLED === 'true',
     topN: 20,
     // 🔴 FIXED: Stricter criteria (v3.1)
     minWinRate: 0.60,  // Up from 0.70 to match bot-config (60%+)
@@ -98,22 +117,19 @@ let CONFIG = {
     // Cap copies at the risk contract's per-trade limit — a copy above
     // maxPerTradePct × capital would be silently skipped by the risk guard
     // anyway (guard checks the USD notional before the order).
-    maxSizePerTrade: Math.min(15, CAPITAL_USD * 0.02),
+    maxSizePerTrade: Math.min(15, CAPITAL_USD * MAX_PER_TRADE_PCT),
     maxSlippage: 0.03,
-    minTradeSize: 10,  // Up from 5
+    minTradeSize: Math.min(10, Math.max(2, Math.round(CAPITAL_USD * 0.05))),
     delay: 500,
-    customWallets: [
-      '0xc2e7800b5af46e6093872b177b7a5e7f0563be51',
-      '0x58c3f5d66c95d4c41b093fbdd2520e46b6c9de74',
-    ] as string[],
+    customWallets: parseCustomWallets(process.env.CUSTOM_WALLETS),
   },
 
   arbitrage: {
     enabled: process.env.ARBITRAGE_ENABLED === 'true',
     // 🔴 FIXED: Higher profit threshold for gas fees
     profitThreshold: 0.01,  // Up from 0.001 to 1%
-    minTradeSize: 20,  // Up from 5 to reduce gas impact
-    maxTradeSize: 100,  // Up from 50
+    minTradeSize: CAPITAL_USD <= 150 ? 10 : 20,
+    maxTradeSize: Math.min(100, Math.round(CAPITAL_USD * 0.3)),
     minVolume24h: 5000,
     autoExecute: true,
     enableRebalancer: true,
@@ -126,12 +142,10 @@ let CONFIG = {
   dipArb: {
     enabled: process.env.DIPARB_ENABLED === 'true',
     coins: ['BTC', 'ETH', 'SOL'] as const,
-    shares: 10,
+    shares: parseInt(process.env.DIPARB_SHARES || (CAPITAL_USD <= 150 ? '5' : '10'), 10),
     sumTarget: 0.92,
     autoRotate: true,
     autoExecute: true,
-    // 🔴 NEW: Minimum trade value
-    minTradeValueUSD: 1.5,  // $1.50 minimum
   },
 
   onchain: {
@@ -151,12 +165,6 @@ let CONFIG = {
     enabled: false,
     trendFollowing: true,
     minTrendStrength: 0.02,
-    // 🔴 NEW: Stop-loss and take-profit
-    stopLossPct: 0.15,
-    takeProfitPct: 0.25,
-    trailingStopPct: 0.10,
-    maxHoldDays: 7,
-    minRiskReward: 1.5,
   },
 
   dryRun: process.env.DRY_RUN !== 'false',
@@ -257,8 +265,21 @@ function log(level: LogLevel, message: string, data?: unknown) {
   dashboardEmitter.log(level, message, data);
 }
 
+let dashboardDirty = false;
+const backgroundTimers: NodeJS.Timeout[] = [];
+
+function trackTimer(timer: NodeJS.Timeout): NodeJS.Timeout {
+  backgroundTimers.push(timer);
+  return timer;
+}
+
 function updateDashboard() {
+  dashboardDirty = false;
   dashboardEmitter.updateState(state);
+}
+
+function markDashboardDirty() {
+  dashboardDirty = true;
 }
 
 // v3.2: single source of truth for the config the dashboard receives
@@ -516,7 +537,7 @@ function recordTradeForHistory(trade: Omit<TradeRecord, 'id' | 'timestamp'>) {
   if (sessionTrades.length > 500) sessionTrades.splice(0, sessionTrades.length - 500);
 }
 
-function persistSession() {
+function persistSession(sync: boolean = false) {
   try {
     const session = createSessionFromState(
       state.startTime,
@@ -556,7 +577,8 @@ function persistSession() {
     const totalWins = history.sessions.reduce((sum, s) => sum + s.wins, 0);
     history.overallWinRate = history.totalTrades > 0 ? (totalWins / history.totalTrades) * 100 : 0;
     if (history.sessions.length > 100) history.sessions = history.sessions.slice(0, 100);
-    saveHistory(history);
+    if (sync) saveHistory(history);
+    else void saveHistoryAsync(history);
   } catch { /* history persistence must never break trading */ }
 }
 
@@ -567,6 +589,7 @@ function persistSession() {
 // false-positive on unrealized swings) and the subgraph UserPosition shape
 // carries none of the value fields.
 async function refreshExposure(sdk: PolymarketSDK) {
+  if (!getConfiguredPrivateKey()) return;
   try {
     const address = sdk.tradingService.getAddress();
     const positions = await sdk.wallets.getWalletPositions(address) as unknown as Array<Record<string, unknown>>;
@@ -853,10 +876,12 @@ async function setupArbitrage(_sdk: PolymarketSDK) {
 
   // Create standalone ArbitrageService (not using SDK wrapper)
   arbService = new ArbitrageService({
-    privateKey: CONFIG.dryRun ? undefined : process.env.POLYMARKET_PRIVATE_KEY,
+    privateKey: CONFIG.dryRun ? undefined : getConfiguredPrivateKey(),
     profitThreshold: CONFIG.arbitrage.profitThreshold,
     minTradeSize: CONFIG.arbitrage.minTradeSize,
     maxTradeSize: CONFIG.arbitrage.maxTradeSize,
+    estimatedGasCostUsd: CONFIG.arbitrage.estimatedGasCostUSD,
+    minNetProfitUsd: CONFIG.arbitrage.minNetProfit,
     autoExecute: !CONFIG.dryRun && CONFIG.arbitrage.autoExecute,
     enableRebalancer: !CONFIG.dryRun && CONFIG.arbitrage.enableRebalancer,
     enableLogging: true,
@@ -960,9 +985,6 @@ async function setupDipArb(sdk: PolymarketSDK) {
     state.dipArb.endTime = market.endTime ? new Date(market.endTime).getTime() : null;
     state.dipArb.status = 'active'; // Force status update
     updateDashboard();
-
-    // Also notify dashboard specifically about status change
-    dashboardEmitter.updateStrategyStatus('dipArb', 'active', market.name);
   });
 
   // Listen to newRound for round changes
@@ -1100,16 +1122,13 @@ let swapService: SwapService | null = null;
 
 async function updateBalances() {
   if (CONFIG.dryRun) {
-    // SIMULATION: Mock balances
-    // Base 10,000 + whatever PnL we've made in this session
-    state.usdcEBalance = 10000 + state.totalPnL;
-    state.maticBalance = 100;
-
-    // Only verify once/log sparsely
-    if (Math.random() < 0.05) { // Occasional log
-      // no-op
+    // SIMULATION: Mock balances (10,000 base + session PnL)
+    const nextUsdcE = 10000 + state.totalPnL;
+    if (state.usdcEBalance !== nextUsdcE || state.maticBalance !== 100) {
+      state.usdcEBalance = nextUsdcE;
+      state.maticBalance = 100;
+      updateDashboard();
     }
-    updateDashboard();
     return;
   }
 
@@ -1148,11 +1167,15 @@ async function setupSwap() {
   log('SWAP', 'Setting up Wallet & Balance Monitor...');
 
   try {
-    if (!process.env.POLYMARKET_PRIVATE_KEY) return;
+    const privateKey = getConfiguredPrivateKey();
+    if (!privateKey) {
+      log('SWAP', 'No wallet configured — skipping on-chain balance monitor (paper mode)');
+      return;
+    }
 
     // Create SwapService with signer
     const provider = new ethers.providers.JsonRpcProvider(resolvePolygonRpcUrl());
-    const signer = new ethers.Wallet(process.env.POLYMARKET_PRIVATE_KEY, provider);
+    const signer = new ethers.Wallet(privateKey, provider);
     swapService = new SwapService(signer);
 
     // Initial fetch
@@ -1170,7 +1193,7 @@ async function setupSwap() {
     }
 
     // Poll balances every 30 seconds
-    setInterval(updateBalances, 30000);
+    trackTimer(setInterval(updateBalances, 30000));
 
     updateDashboard();
   } catch (err) {
@@ -1178,15 +1201,34 @@ async function setupSwap() {
   }
 }
 
+async function monitorMatic() {
+  if (CONFIG.dryRun || !onchainService) return;
+  try {
+    const balances = await onchainService.getTokenBalances();
+    const matic = parseFloat(balances.matic);
+    if (!Number.isFinite(matic)) return;
+    state.maticBalance = matic;
+    if (matic < CONFIG.onchain.minMatic) {
+      log('WARN', `⛽ Low POL/MATIC gas balance (${matic.toFixed(4)} < ${CONFIG.onchain.minMatic}) — pausing trading 15m`);
+      state.isPaused = true;
+      state.pauseUntil = Date.now() + 15 * 60 * 1000;
+      updateDashboard();
+    } else {
+      markDashboardDirty();
+    }
+  } catch { /* non-fatal; retry on next poll */ }
+}
+
 async function setupOnchain() {
   if (!CONFIG.onchain.enabled || CONFIG.dryRun) return;
   log('CHAIN', 'Checking on-chain approvals...');
 
   try {
-    if (!process.env.POLYMARKET_PRIVATE_KEY) return;
+    const privateKey = getConfiguredPrivateKey();
+    if (!privateKey) return;
 
     const onchain = new OnchainService({
-      privateKey: process.env.POLYMARKET_PRIVATE_KEY,
+      privateKey,
       rpcUrl: resolvePolygonRpcUrl(),
     });
     onchainService = onchain; // v3.2: module handle for reconcilePnl()
@@ -1266,7 +1308,7 @@ async function setupBinanceAnalysis(sdk: PolymarketSDK) {
   }
 
   await updateTrends();
-  setInterval(updateTrends, 5 * 60 * 1000);
+  trackTimer(setInterval(updateTrends, 5 * 60 * 1000));
 }
 
 async function setupDirectTrading(sdk: PolymarketSDK) {
@@ -1387,12 +1429,17 @@ async function setupDirectTrading(sdk: PolymarketSDK) {
   }
 
   // Check every 5 minutes
-  setInterval(checkTrendTrades, 5 * 60 * 1000);
+  trackTimer(setInterval(checkTrendTrades, 5 * 60 * 1000));
   // Initial check after 10 seconds (let trends stabilize)
-  setTimeout(checkTrendTrades, 10000);
+  trackTimer(setTimeout(checkTrendTrades, 10000));
 }
 
 async function setupPortfolioManager(sdk: PolymarketSDK) {
+  if (!getConfiguredPrivateKey()) {
+    log('INFO', 'Paper mode without wallet — skipping on-chain portfolio sync');
+    return;
+  }
+
   log('INFO', 'Starting Portfolio Manager...');
 
   // Initial Sync
@@ -1406,38 +1453,32 @@ async function setupPortfolioManager(sdk: PolymarketSDK) {
   }
 
   // Periodic Position Sync (Every 30s)
-  setInterval(async () => {
+  trackTimer(setInterval(async () => {
     try {
       const positions = await sdk.wallets.getWalletPositions(sdk.tradingService.getAddress());
 
-      // Enrich positions with market data (to check if won or lost)
-      const enrichedPositions = await Promise.all(positions.map(async (pos: any) => {
-        try {
-          // Use cached market data if available
-          const market = await sdk.markets.getMarket(pos.conditionId);
-          if (market) {
-            pos.marketClosed = market.closed;
-
-            // Enrich with current price for PnL
-            // Try to find the token in the market outcomes
-            const token = market.tokens.find((t: any) => t.tokenId === pos.asset);
-
-            if (token) {
-              pos.isWinner = token.winner || false;
-              // Store current price for frontend
-              pos.curPrice = token.price || 0;
+      // Enrich positions with market data in bounded batches of 3 (avoids API burst)
+      const enrichedPositions: any[] = [];
+      for (let i = 0; i < positions.length; i += 3) {
+        const chunk = positions.slice(i, i + 3);
+        const batch = await Promise.all(chunk.map(async (pos: any) => {
+          try {
+            const market = await sdk.markets.getMarket(pos.conditionId);
+            if (market) {
+              pos.marketClosed = market.closed;
+              const token = market.tokens.find((t: any) => t.tokenId === pos.asset);
+              if (token) {
+                pos.isWinner = token.winner || false;
+                pos.curPrice = token.price || 0;
+              }
             }
-
-            // If market is closed but winner info is missing/false, assume lost unless proven otherwise
-            if (market.closed && !pos.isWinner) {
-              // Double check if ANY token won (if market resolved)
-            }
+          } catch {
+            // Ignore market fetch errors, keep basic pos data
           }
-        } catch (e) {
-          // Ignore market fetch errors, keep basic pos data
-        }
-        return pos;
-      }));
+          return pos;
+        }));
+        enrichedPositions.push(...batch);
+      }
 
       // Calculate Unrealized PnL
       let unrealized = 0;
@@ -1462,22 +1503,25 @@ async function setupPortfolioManager(sdk: PolymarketSDK) {
     } catch (err: any) {
       log('WARN', `Portfolio sync error: ${err.message}`);
     }
-  }, 30 * 1000);
+  }, 30 * 1000));
 }
 
 async function main() {
-  console.clear();
+  if (process.stdout.isTTY) console.clear();
   console.log('╔════════════════════════════════════════════════════════════════════╗');
   console.log('║          POLYMARKET BOT v3.2 + DASHBOARD                           ║');
   console.log('╚════════════════════════════════════════════════════════════════════╝\n');
 
-  // Start Dashboard Server (v3.2: localhost bind + optional token auth)
+  // Start Dashboard Server (localhost bind + 2-user scrypt cookie auth or legacy token)
+  const dashPort = parseInt(process.env.DASHBOARD_PORT || '3001', 10);
   const dashToken = process.env.DASHBOARD_TOKEN;
-  startDashboard({ port: 3001, token: dashToken });
-  console.log(`\n🌐 Dashboard: http://localhost:3001${dashToken ? `/?token=${dashToken}` : ''}\n`);
+  const dashUsers = process.env.DASHBOARD_USERS;
+  startDashboard({ port: dashPort, token: dashToken, users: dashUsers });
+  console.log(`\n🌐 Dashboard: http://localhost:${dashPort} (keep private behind SSH tunnel)\n`);
 
-  if (!process.env.POLYMARKET_PRIVATE_KEY) {
-    log('ERROR', 'POLYMARKET_PRIVATE_KEY not found');
+  const privateKey = getConfiguredPrivateKey();
+  if (!privateKey && !CONFIG.dryRun) {
+    log('ERROR', 'POLYMARKET_PRIVATE_KEY is required when DRY_RUN=false');
     process.exit(1);
   }
 
@@ -1502,16 +1546,29 @@ async function main() {
       trades: 0,
       totalVolume: 0,
     };
-    log('INFO', '📝 Paper Trading Activated: Simulating trades with $250 initial capital');
+    log('INFO', `📝 Paper Trading Activated: Simulating trades with $${CONFIG.capital.totalUsd} initial capital`);
     updateDashboard();
   }
 
-  const sdk = await PolymarketSDK.create({
-    privateKey: process.env.POLYMARKET_PRIVATE_KEY,
-  });
+  let sdk: PolymarketSDK;
+  if (!CONFIG.dryRun && privateKey) {
+    sdk = await PolymarketSDK.create({ privateKey });
+    log('INFO', `Wallet: ${sdk.tradingService.getAddress()}`);
+  } else {
+    sdk = new PolymarketSDK(privateKey ? { privateKey } : {});
+    sdk.connect();
+    try {
+      await sdk.waitForConnection(10000);
+    } catch (err) {
+      log('WARN', `Realtime WebSocket connection timeout (continuing in paper mode): ${(err as Error).message}`);
+    }
+    if (!privateKey) {
+      log('INFO', 'Mode: Paper trading / Dry-run (no wallet, no CLOB login)');
+    } else {
+      log('INFO', `Wallet: ${sdk.tradingService.getAddress()} (dry-run — CLOB login skipped)`);
+    }
+  }
   activeSdk = sdk;
-
-  log('INFO', `Wallet: ${sdk.tradingService.getAddress()}`);
 
   // Setup all services
   await setupOnchain(); // MUST BE FIRST (Approvals + PnL baseline anchor)
@@ -1522,16 +1579,17 @@ async function main() {
   await setupArbitrage(sdk);
   await setupDipArb(sdk);
 
-  // v3.2: exposure is chain-seeded every 60s; PnL reconciled every 5 min;
-  // session history is upserted every 5 min so a crash loses at most that
-  setInterval(() => void refreshExposure(sdk), 60_000);
-  setInterval(() => void reconcilePnl(), 5 * 60_000);
-  setInterval(() => persistSession(), 5 * 60_000);
+  // v3.2: exposure is chain-seeded every 60s; PnL reconciled & gas checked every 5 min;
+  // session history is upserted asynchronously every 5 min
+  trackTimer(setInterval(() => void refreshExposure(sdk), 60_000));
+  trackTimer(setInterval(() => void reconcilePnl(), 5 * 60_000));
+  trackTimer(setInterval(() => void monitorMatic(), 5 * 60_000));
+  trackTimer(setInterval(() => persistSession(false), 5 * 60_000));
 
-  // Periodic state update
-  setInterval(() => {
-    updateDashboard();
-  }, 5000);
+  // Periodic state broadcast only when marked dirty
+  trackTimer(setInterval(() => {
+    if (dashboardDirty) updateDashboard();
+  }, 5000));
 
   // Setup Direct Trading
   await setupDirectTrading(sdk);
@@ -1539,15 +1597,39 @@ async function main() {
   // Setup Portfolio Manager (Persistence)
   await setupPortfolioManager(sdk);
 
+  const ALLOWED_STRATEGIES = new Set(['smartMoney', 'arbitrage', 'dipArb', 'directTrading']);
+
   // Listen for commands from dashboard — single handler (registered after
   // the SDK exists; the old second handler double-processed commands)
-  dashboardEmitter.on('command', async ({ command, payload }: { command: string; payload: any }) => {
+  dashboardEmitter.on('command', async ({ command, payload, actor }: { command: string; payload: any; actor?: string }) => {
+    const safePayload = (payload && typeof payload === 'object' && !Array.isArray(payload)) ? payload : {};
+    const who = actor || 'local';
+    log('INFO', `[CMD:${who}] ${command}`);
     // v3.2: mode toggle — payload.enabled is the TARGET dryRun state
     // (App.tsx sends !isDryRun). dryRun is captured by the copy
     // subscription at start, so it must be restarted on every flip.
     if (command === 'toggleDryRun') {
-      const enable = payload?.enabled === true;
+      const enable = safePayload.enabled === true;
       if (CONFIG.dryRun !== enable) {
+        if (!enable) {
+          const configuredKey = getConfiguredPrivateKey();
+          if (!configuredKey) {
+            log('ERROR', 'Cannot switch to LIVE mode: POLYMARKET_PRIVATE_KEY is not configured. Add a private key to .env and restart.');
+            dashboardEmitter.updateConfig(buildDashboardConfig());
+            return;
+          }
+          if (!sdk.isInitialized()) {
+            try {
+              await sdk.initialize();
+              await setupOnchain();
+            } catch (err) {
+              log('ERROR', `Cannot switch to LIVE mode: failed to initialize CLOB/onchain: ${(err as Error).message}`);
+              dashboardEmitter.updateConfig(buildDashboardConfig());
+              return;
+            }
+          }
+        }
+
         log('INFO', `Switching to ${enable ? 'DRY RUN' : 'LIVE'} mode... (Requested by user)`);
 
         CONFIG.dryRun = enable;
@@ -1615,7 +1697,12 @@ async function main() {
     }
 
     if (command === 'closePosition') {
-      const { tokenId, size } = payload;
+      const tokenId = typeof safePayload.tokenId === 'string' ? safePayload.tokenId.trim() : '';
+      const size = Number(safePayload.size);
+      if (!tokenId || tokenId.length > 128 || !Number.isFinite(size) || size <= 0) {
+        log('WARN', `Invalid closePosition payload from ${who}`);
+        return;
+      }
       log('TRADE', `Closing position: ${tokenId} (${size} shares)`);
 
       if (CONFIG.dryRun) {
@@ -1624,14 +1711,20 @@ async function main() {
       }
 
       await executeClosePosition(sdk, tokenId, size);
+      return;
     }
 
     if (command === 'toggleStrategy') {
-      const { strategy, enabled } = payload;
-      const strategyName = strategy as keyof typeof CONFIG;
+      const strategy = typeof safePayload.strategy === 'string' ? safePayload.strategy : '';
+      const enabled = safePayload.enabled;
+      if (!ALLOWED_STRATEGIES.has(strategy) || typeof enabled !== 'boolean') {
+        log('WARN', `Invalid toggleStrategy payload from ${who}`);
+        return;
+      }
+      const strategyName = strategy as 'smartMoney' | 'arbitrage' | 'dipArb' | 'directTrading';
 
-      if (CONFIG[strategyName] && typeof (CONFIG[strategyName] as any).enabled !== 'undefined') {
-        (CONFIG[strategyName] as any).enabled = enabled;
+      if (CONFIG[strategyName]) {
+        CONFIG[strategyName].enabled = enabled;
         log('INFO', `⚙️ Strategy ${strategy} ${enabled ? 'ENABLED' : 'DISABLED'}`);
 
         // Actively Start/Stop Services based on toggle
@@ -1654,7 +1747,7 @@ async function main() {
                 // Update config
                 arbService.updateConfig({
                   profitThreshold: CONFIG.arbitrage.profitThreshold,
-                  autoExecute: CONFIG.arbitrage.autoExecute,
+                  autoExecute: !CONFIG.dryRun && CONFIG.arbitrage.autoExecute,
                 });
 
                 if (arbService.isActive()) {
@@ -1730,7 +1823,11 @@ async function main() {
     }
 
     if (command === 'redeemPosition') {
-      const { conditionId } = payload;
+      const conditionId = typeof safePayload.conditionId === 'string' ? safePayload.conditionId.trim() : '';
+      if (!/^0x[a-fA-F0-9]{64}$/.test(conditionId)) {
+        log('WARN', `Invalid redeemPosition conditionId from ${who}`);
+        return;
+      }
       log('CHAIN', `Redeem requested for: ${conditionId}`);
 
       if (CONFIG.dryRun) {
@@ -1738,10 +1835,16 @@ async function main() {
         return;
       }
 
+      const privateKey = getConfiguredPrivateKey();
+      if (!privateKey) {
+        log('WARN', '❌ Redeem failed: POLYMARKET_PRIVATE_KEY is not configured');
+        return;
+      }
+
       try {
         // Create CTFClient instance for on-chain redemption
         const ctfClient = new CTFClient({
-          privateKey: process.env.POLYMARKET_PRIVATE_KEY!,
+          privateKey,
         });
 
         // 1. Fetch market details to get Token IDs (required for Polymarket CLOB redemption)
@@ -1776,15 +1879,26 @@ async function main() {
     }
   });
 
-  process.on('SIGINT', async () => {
-    console.log('\n\nShutting down...');
-    persistSession(); // final history checkpoint
+  let shuttingDown = false;
+  async function shutdown(signal: string) {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`\n\nShutting down (${signal})...`);
+    for (const t of backgroundTimers) {
+      clearInterval(t);
+      clearTimeout(t);
+    }
+    persistSession(true); // final atomic history checkpoint
     stopSmartMoneyCopy();
-    if (arbService) await arbService.stop();
-    await sdk.dipArb.stop();
+    try { if (arbService) await arbService.stop(); } catch { /* best effort */ }
+    try { await sdk.dipArb.stop(); } catch { /* best effort */ }
+    try { await stopDashboard(); } catch { /* best effort */ }
     sdk.stop();
     process.exit(0);
-  });
+  }
+
+  process.on('SIGINT', () => void shutdown('SIGINT'));
+  process.on('SIGTERM', () => void shutdown('SIGTERM'));
 
   log('INFO', '🚀 Bot + Dashboard running! Press Ctrl+C to stop.\n');
 
@@ -1812,7 +1926,7 @@ async function main() {
     console.log('═'.repeat(70) + '\n');
   }
 
-  setInterval(displayStatus, 60000);
+  trackTimer(setInterval(displayStatus, STATUS_LOG_INTERVAL_MS));
   displayStatus(); // Initial call
 }
 

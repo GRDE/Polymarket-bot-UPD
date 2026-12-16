@@ -22,4 +22,5 @@ export { PositionsPage } from './PositionsPage';
 export { StrategyControls } from './StrategyControls';
 export { ConfirmModal } from './ConfirmModal';
 export type { ConfirmConfig } from './ConfirmModal';
+export { LoginScreen } from './LoginScreen';
 

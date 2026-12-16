@@ -1,16 +1,30 @@
 import { useEffect, useState } from 'react';
-import type { BotState, BotConfig } from '../types';
+import type { BotState, BotConfig, DashboardUser } from '../types';
 
 interface HeaderProps {
   state: BotState | null;
   config: BotConfig | null;
   connected: boolean;
+  user?: DashboardUser;
+  authEnabled?: boolean;
+  onLogout?: () => void;
   onHistoryClick?: () => void;
   onPositionsClick?: () => void;
   onToggleDryRun?: () => void;
 }
 
-export function Header({ state, config, connected, onHistoryClick, onPositionsClick, onToggleDryRun }: HeaderProps) {
+export function Header({
+  state,
+  config,
+  connected,
+  user,
+  authEnabled,
+  onLogout,
+  onHistoryClick,
+  onPositionsClick,
+  onToggleDryRun,
+}: HeaderProps) {
+  const isReadOnly = user?.role === 'readonly';
   const [runtime, setRuntime] = useState('0m');
 
   useEffect(() => {
@@ -106,17 +120,36 @@ export function Header({ state, config, connected, onHistoryClick, onPositionsCl
             Positions
           </button>
 
-          {/* Toggle Dry Run / Live */}
-          <button
-            onClick={onToggleDryRun}
-            className={`btn text-sm ${isDryRun
-                ? 'bg-green-500/10 border-green-500/30 hover:bg-green-500/20 text-green-300'
-                : 'bg-red-500/10 border-red-500/30 hover:bg-red-500/20 text-red-300'
-              }`}
-          >
-            <span>{isDryRun ? '💰' : '🧪'}</span>
-            Switch to {isDryRun ? 'LIVE' : 'DRY RUN'}
-          </button>
+          {/* Toggle Dry Run / Live (admin only) */}
+          {!isReadOnly && (
+            <button
+              onClick={onToggleDryRun}
+              className={`btn text-sm ${isDryRun
+                  ? 'bg-green-500/10 border-green-500/30 hover:bg-green-500/20 text-green-300'
+                  : 'bg-red-500/10 border-red-500/30 hover:bg-red-500/20 text-red-300'
+                }`}
+            >
+              <span>{isDryRun ? '💰' : '🧪'}</span>
+              Switch to {isDryRun ? 'LIVE' : 'DRY RUN'}
+            </button>
+          )}
+
+          {authEnabled && user && (
+            <div className="flex items-center gap-2">
+              <span className="badge bg-white/5 border border-white/10 text-gray-300 text-xs">
+                👤 {user.username} ({user.role})
+              </span>
+              {onLogout && (
+                <button
+                  onClick={onLogout}
+                  className="btn btn-secondary text-xs px-2.5 py-1.5"
+                  title="Sign out"
+                >
+                  Logout
+                </button>
+              )}
+            </div>
+          )}
 
           <div className="w-px h-8 bg-white/10" />
 

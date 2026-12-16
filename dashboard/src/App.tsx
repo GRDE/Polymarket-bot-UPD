@@ -1,5 +1,6 @@
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
 import { useWebSocket } from './hooks/useWebSocket';
+import type { DashboardAuthInfo, DashboardUser } from './types';
 import {
   Header,
   BalanceCards,
@@ -20,6 +21,7 @@ import {
   HistoryPage,
   PositionsPage,
   StrategyControls,
+  LoginScreen,
   type ConfirmConfig,
 } from './components';
 
@@ -27,9 +29,46 @@ type Page = 'dashboard' | 'history' | 'positions';
 
 function App() {
   const [currentPage, setCurrentPage] = useState<Page>('dashboard');
-  const { state, config, logs, connected, error, commandError, sendCommand } = useWebSocket();
+  const [authLoading, setAuthLoading] = useState(true);
+  const [auth, setAuth] = useState<DashboardAuthInfo>({ authEnabled: false, authenticated: false });
+
+  useEffect(() => {
+    let cancelled = false;
+    fetch('/api/auth/me', { credentials: 'same-origin' })
+      .then((res) => (res.ok ? res.json() : Promise.reject(new Error('auth check failed'))))
+      .then((info: DashboardAuthInfo) => {
+        if (!cancelled) {
+          setAuth(info);
+          setAuthLoading(false);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          // If bot backend is offline during Vite dev, allow WS hook to surface connection status
+          setAuth({ authEnabled: false, authenticated: true });
+          setAuthLoading(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const wsEnabled = !authLoading && (!auth.authEnabled || auth.authenticated);
+  const { state, config, logs, connected, error, commandError, sendCommand } = useWebSocket(wsEnabled);
   const isDryRun = config?.dryRun ?? true;
   const isHalted = state?.permanentlyHalted ?? false;
+  const isReadOnly = auth.user?.role === 'readonly';
+
+  const handleLoginSuccess = (user: DashboardUser) => {
+    setAuth({ authEnabled: true, authenticated: true, user });
+  };
+
+  const handleLogout = async () => {
+    await fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' }).catch(() => {});
+    setAuth({ authEnabled: true, authenticated: false });
+    setCurrentPage('dashboard');
+  };
 
   // Promise-based confirmation dialog (replaces window.confirm)
   const [confirmState, setConfirmState] = useState<(ConfirmConfig & { resolve: (v: boolean) => void }) | null>(null);
@@ -87,6 +126,18 @@ function App() {
     }
   };
 
+  if (authLoading) {
+    return (
+      <div className="min-h-screen bg-poly-dark text-gray-400 flex items-center justify-center text-sm">
+        Checking session...
+      </div>
+    );
+  }
+
+  if (auth.authEnabled && !auth.authenticated) {
+    return <LoginScreen onLoginSuccess={handleLoginSuccess} />;
+  }
+
   // History page
   if (currentPage === 'history') {
     return <HistoryPage onBack={() => setCurrentPage('dashboard')} />;
@@ -98,6 +149,7 @@ function App() {
       <PositionsPage
         onBack={() => setCurrentPage('dashboard')}
         state={state}
+        readOnly={isReadOnly}
         onClosePosition={handleClosePosition}
         onRedeemPosition={handleRedeemPosition}
       />
@@ -139,6 +191,9 @@ function App() {
         state={state}
         config={config}
         connected={connected}
+        user={auth.user}
+        authEnabled={auth.authEnabled}
+        onLogout={handleLogout}
         onHistoryClick={() => setCurrentPage('history')}
         onPositionsClick={() => setCurrentPage('positions')}
         onToggleDryRun={handleToggleDryRun}
@@ -174,6 +229,7 @@ function App() {
               onEmergencyStop={handleEmergencyStop}
               onPanicSell={handlePanicSell}
               halted={isHalted}
+              readOnly={isReadOnly}
             />
             <TrendIndicators state={state} />
             <StrategyGrid state={state} config={config} />

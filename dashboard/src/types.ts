@@ -264,3 +264,14 @@ export interface HistoryData {
   totalTrades: number;
   overallWinRate: number;
 }
+
+export interface DashboardUser {
+  username: string;
+  role: 'admin' | 'readonly';
+}
+
+export interface DashboardAuthInfo {
+  authEnabled: boolean;
+  authenticated: boolean;
+  user?: DashboardUser;
+}

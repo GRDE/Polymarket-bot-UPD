@@ -2,21 +2,20 @@ import { useState, useEffect, useCallback, useRef } from 'react';
 import type { BotState, BotConfig, LogEntry, DashboardData } from '../types';
 
 interface WebSocketMessage {
-  type: 'state' | 'log' | 'config' | 'full';
+  type: 'state' | 'log' | 'config' | 'full' | 'error';
   payload: unknown;
 }
 
 // Connect to same host:port when served by bot, or port 3001 for dev.
-// v3.2: forward ?token= from the page URL — browser WebSockets cannot set
-// auth headers, so the query param is the only token channel.
-const dashToken = new URLSearchParams(window.location.search).get('token');
+// Protocol-aware (wss:// over HTTPS, ws:// over HTTP). Authentication uses the
+// HttpOnly session cookie automatically sent during the WebSocket handshake.
+const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
 const wsBase = window.location.port === '5173'
-  ? `ws://${window.location.hostname}:3001`
-  : `ws://${window.location.host}`;
-const WS_URL = dashToken ? `${wsBase}/?token=${encodeURIComponent(dashToken)}` : wsBase;
+  ? `${wsProto}//${window.location.hostname}:3001`
+  : `${wsProto}//${window.location.host}`;
 const MAX_LOGS = 200;
 
-export function useWebSocket() {
+export function useWebSocket(enabled: boolean = true) {
   const [state, setState] = useState<BotState | null>(null);
   const [config, setConfig] = useState<BotConfig | null>(null);
   const [logs, setLogs] = useState<LogEntry[]>([]);
@@ -27,10 +26,11 @@ export function useWebSocket() {
   const reconnectTimeoutRef = useRef<number | null>(null);
 
   const connect = useCallback(() => {
+    if (!enabled) return;
     if (wsRef.current?.readyState === WebSocket.OPEN) return;
 
     try {
-      const ws = new WebSocket(WS_URL);
+      const ws = new WebSocket(wsBase);
 
       ws.onopen = () => {
         console.log('[Dashboard] Connected to bot');
@@ -62,6 +62,10 @@ export function useWebSocket() {
                 return newLogs.slice(0, MAX_LOGS);
               });
               break;
+            case 'error':
+              setCommandError(String(message.payload || 'Command rejected'));
+              window.setTimeout(() => setCommandError(null), 5000);
+              break;
           }
         } catch (e) {
           console.error('[Dashboard] Failed to parse message:', e);
@@ -69,13 +73,14 @@ export function useWebSocket() {
       };
 
       ws.onclose = () => {
-        console.log('[Dashboard] Disconnected, reconnecting...');
         setConnected(false);
         wsRef.current = null;
 
-        reconnectTimeoutRef.current = window.setTimeout(() => {
-          connect();
-        }, 3000);
+        if (enabled) {
+          reconnectTimeoutRef.current = window.setTimeout(() => {
+            connect();
+          }, 3000);
+        }
       };
 
       ws.onerror = () => {
@@ -87,9 +92,22 @@ export function useWebSocket() {
     } catch (e) {
       setError(`Failed to connect: ${e}`);
     }
-  }, []);
+  }, [enabled]);
 
   useEffect(() => {
+    if (!enabled) {
+      if (reconnectTimeoutRef.current) {
+        clearTimeout(reconnectTimeoutRef.current);
+        reconnectTimeoutRef.current = null;
+      }
+      if (wsRef.current) {
+        wsRef.current.close();
+        wsRef.current = null;
+      }
+      setConnected(false);
+      return;
+    }
+
     connect();
 
     return () => {
@@ -100,7 +118,7 @@ export function useWebSocket() {
         wsRef.current.close();
       }
     };
-  }, [connect]);
+  }, [connect, enabled]);
 
   const sendCommand = (command: string, payload: unknown): boolean => {
     if (wsRef.current?.readyState === WebSocket.OPEN) {
@@ -109,7 +127,6 @@ export function useWebSocket() {
       return true;
     }
     console.error('[Dashboard] Cannot send command, WebSocket not connected');
-    // Silent failures are unacceptable for emergency controls — surface it
     setCommandError(`"${command}" was NOT sent — dashboard is not connected to the bot`);
     window.setTimeout(() => setCommandError(null), 5000);
     return false;

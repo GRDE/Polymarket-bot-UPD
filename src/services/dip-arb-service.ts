@@ -352,14 +352,16 @@ export class DipArbService extends EventEmitter {
     this.log(`Duration: ${market.durationMinutes}m`);
     this.log(`Auto Execute: ${this.config.autoExecute ? 'YES' : 'NO'}`);
 
-    // Initialize trading service if available
-    if (this.tradingService) {
+    // Initialize trading service only when autoExecute is enabled
+    if (this.tradingService && this.config.autoExecute) {
       try {
         await this.tradingService.initialize();
         this.log(`Wallet: ${this.ctf?.getAddress()}`);
       } catch (error) {
         this.log(`Warning: Trading service init failed: ${error}`);
       }
+    } else if (this.tradingService) {
+      this.log('Dry-run / monitor-only mode - skipping trading service init');
     } else {
       this.log('No wallet configured - monitoring only');
     }

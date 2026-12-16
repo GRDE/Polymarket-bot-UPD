@@ -469,7 +469,7 @@ export class PolymarketSDK {
     // Initialize DipArbService
     this.dipArb = new DipArbService(
       this.realtime,
-      this.tradingService,
+      config.privateKey ? this.tradingService : null,
       this.markets,
       config.privateKey,
       config.chainId

@@ -3,7 +3,8 @@
  * Saves and loads trading session history to/from a JSON file
  */
 
-import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'fs';
+import { existsSync, readFileSync, writeFileSync, renameSync, mkdirSync } from 'fs';
+import { promises as fsPromises } from 'fs';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
 
@@ -79,55 +80,89 @@ export interface HistoryData {
 const DATA_DIR = join(__dirname, '../../data');
 const HISTORY_FILE = join(DATA_DIR, 'session-history.json');
 
+let cachedHistory: HistoryData | null = null;
+let dirEnsured = false;
+
 /**
  * Ensure data directory exists
  */
 function ensureDataDir(): void {
+  if (dirEnsured) return;
   if (!existsSync(DATA_DIR)) {
     mkdirSync(DATA_DIR, { recursive: true });
   }
+  dirEnsured = true;
 }
 
 /**
- * Load history from file
+ * Load history from memory cache (or disk on first read)
  */
 export function loadHistory(): HistoryData {
+  if (cachedHistory) {
+    return cachedHistory;
+  }
+
   ensureDataDir();
-  
+
   if (!existsSync(HISTORY_FILE)) {
-    return {
+    cachedHistory = {
       sessions: [],
       totalSessions: 0,
       totalProfit: 0,
       totalTrades: 0,
       overallWinRate: 0,
     };
+    return cachedHistory;
   }
 
   try {
     const data = readFileSync(HISTORY_FILE, 'utf-8');
-    return JSON.parse(data) as HistoryData;
+    cachedHistory = JSON.parse(data) as HistoryData;
+    return cachedHistory;
   } catch (error) {
     console.error('[SessionHistory] Error loading history:', error);
-    return {
+    cachedHistory = {
       sessions: [],
       totalSessions: 0,
       totalProfit: 0,
       totalTrades: 0,
       overallWinRate: 0,
     };
+    return cachedHistory;
   }
 }
 
 /**
- * Save history to file
+ * Save history atomically to file (sync — use for shutdown/CLI)
  */
 export function saveHistory(history: HistoryData): void {
   ensureDataDir();
-  
+  cachedHistory = history;
+
   try {
-    writeFileSync(HISTORY_FILE, JSON.stringify(history, null, 2));
+    const tmpFile = `${HISTORY_FILE}.tmp`;
+    writeFileSync(tmpFile, JSON.stringify(history, null, 2));
+    renameSync(tmpFile, HISTORY_FILE);
     console.log('[SessionHistory] History saved successfully');
+  } catch (error) {
+    console.error('[SessionHistory] Error saving history:', error);
+  }
+}
+
+/**
+ * Save history atomically without blocking the event loop (for periodic VPS checkpoints)
+ */
+export async function saveHistoryAsync(history: HistoryData): Promise<void> {
+  cachedHistory = history;
+
+  try {
+    if (!dirEnsured) {
+      await fsPromises.mkdir(DATA_DIR, { recursive: true });
+      dirEnsured = true;
+    }
+    const tmpFile = `${HISTORY_FILE}.tmp`;
+    await fsPromises.writeFile(tmpFile, JSON.stringify(history, null, 2), 'utf-8');
+    await fsPromises.rename(tmpFile, HISTORY_FILE);
   } catch (error) {
     console.error('[SessionHistory] Error saving history:', error);
   }
